@@ -10,6 +10,10 @@ interface ExcelFileDropAreaProps {
   subtitle: string;
   /** When true, the picker accepts several Excel files in one drop/selection. */
   multiple?: boolean;
+  /** File-picker filter. Defaults to Excel workbooks. */
+  accept?: string;
+  /** Extra acceptance check (size is always enforced). Defaults to Excel extensions. */
+  isAcceptedFile?: (file: File) => boolean;
   onFiles: (files: File[]) => void;
   onInvalid: () => void;
 }
@@ -23,6 +27,8 @@ export function ExcelFileDropArea({
   title,
   subtitle,
   multiple = false,
+  accept = EXCEL_INPUT_ACCEPT,
+  isAcceptedFile = isExcelFile,
   onFiles,
   onInvalid,
 }: ExcelFileDropAreaProps): JSX.Element {
@@ -36,7 +42,7 @@ export function ExcelFileDropArea({
 
       const candidates = Array.from(list);
       const accepted = candidates.filter(
-        (file) => isExcelFile(file) && file.size <= EXCEL_MAX_BYTES
+        (file) => isAcceptedFile(file) && file.size <= EXCEL_MAX_BYTES
       );
 
       if (accepted.length === 0) {
@@ -46,7 +52,7 @@ export function ExcelFileDropArea({
 
       onFiles(multiple ? accepted : [accepted[0]]);
     },
-    [multiple, onFiles, onInvalid]
+    [isAcceptedFile, multiple, onFiles, onInvalid]
   );
 
   return (
@@ -116,7 +122,7 @@ export function ExcelFileDropArea({
       <input
         ref={inputRef}
         type="file"
-        accept={EXCEL_INPUT_ACCEPT}
+        accept={accept}
         multiple={multiple}
         style={{ display: 'none' }}
         tabIndex={-1}

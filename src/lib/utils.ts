@@ -331,11 +331,24 @@ export function isExcelFile(file: File): boolean {
   return name.endsWith('.xlsx') || name.endsWith('.xls');
 }
 
+/** Discount's website exports the current account as UTF-8 CSV. */
+export function isCsvFile(file: File): boolean {
+  return file.name.toLowerCase().endsWith('.csv');
+}
+
+/** Bank statement the import modal accepts: Excel or the website CSV. */
+export function isBankStatementFile(file: File): boolean {
+  return isExcelFile(file) || isCsvFile(file);
+}
+
 /** Upper bound for Excel imports via the dropzone (10 MB). */
 export const EXCEL_MAX_BYTES = 10 * 1024 * 1024;
 
 /** Native file-picker filter — avoids MIME-only accept checks that break drag-and-drop. */
 export const EXCEL_INPUT_ACCEPT = '.xlsx,.xls';
+
+/** Bank current-account picker — Excel plus the Discount website CSV. */
+export const BANK_STATEMENT_INPUT_ACCEPT = '.xlsx,.xls,.csv';
 
 export function currentYear(): number {
   return new Date().getFullYear();

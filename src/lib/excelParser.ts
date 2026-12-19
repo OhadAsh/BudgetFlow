@@ -32,6 +32,7 @@ import {
   buildCategoryKindMap,
   formatMonthYear,
   isCategoryType,
+  isCsvFile,
   parseAmount,
   parseSignedAmount,
   toSafeString,
@@ -94,11 +95,40 @@ export function assertWorkbookWithinImportLimits(workbook: XLSX.WorkBook): void 
   }
 }
 
-/** Reads an ArrayBuffer into a workbook and enforces import density caps. */
+/**
+ * Reads an ArrayBuffer into a workbook and enforces import density caps.
+ * `raw` keeps CSV date cells as text. SheetJS otherwise reads `10/11/26`
+ * as month/day and turns a 10 November Bit credit into 11 October.
+ * Excel workbooks still yield numeric cells.
+ */
 function readWorkbookWithLimits(buffer: ArrayBuffer): XLSX.WorkBook {
-  const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+  const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array', raw: true });
   assertWorkbookWithinImportLimits(workbook);
   return workbook;
+}
+
+/**
+ * The bank's website CSV writes descriptions such as `הו"ק` and `מט"י` with an
+ * unescaped inner quote. A CSV reader then ends the quoted field early, the row's
+ * columns shift, and an amount like "-4,250" is cut at its comma — the amount
+ * column ends up holding `250"`, which imports as a +250 credit.
+ * A structural quote always touches a comma or a line edge; a quote with a
+ * regular character on both sides is part of the text, so it is doubled ("").
+ * Already-valid CSV is returned unchanged.
+ */
+export function sanitizeBankCsvText(text: string): string {
+  return text.replace(/([^,"\r\n])"(?=[^,"\r\n])/g, '$1""');
+}
+
+/** Reads a bank statement; CSV text is sanitized first, Excel goes through the normal path. */
+async function readBankWorkbook(file: File): Promise<XLSX.WorkBook> {
+  if (isCsvFile(file)) {
+    const text = sanitizeBankCsvText(await file.text());
+    const workbook = XLSX.read(text, { type: 'string', raw: true });
+    assertWorkbookWithinImportLimits(workbook);
+    return workbook;
+  }
+  return readWorkbookWithLimits(await file.arrayBuffer());
 }
 
 export const SETTINGS_SHEET_NAMES = {
@@ -1541,8 +1571,10 @@ const DISCOUNT_HEADER_ALIASES = {
   amount: [
     '₪ זכות/חובה',
     'זכות/חובה',
+    'זכות/חובה ₪',
     'חובה/זכות',
     '₪ חובה/זכות',
+    'חובה/זכות ₪',
     'סכום',
     'סכום בש"ח',
     'סכום בש״ח',
@@ -1678,27 +1710,46 @@ function matchesAnyKeyword(description: string, keywords: string[]): boolean {
 }
 
 /**
+ * Bank Hapoalim Bit (ביט) transfers land on a Discount statement as
+ * "העברה מ… חשבון ב.הפועלים-ביט". That wording contains both "העברה" and
+ * "חשבון", but it is money from another person — not a move between the
+ * user's own accounts, and not a credit-card settlement.
+ * "ביטוח" starts with "ביט", so the match is anchored on "הפועלים" + "ביט".
+ */
+function isHapoalimBitTransfer(description: string): boolean {
+  const normalized = normalizeForKeywordMatch(description);
+  return /הפועלים\s*ביט(?!וח)/.test(normalized);
+}
+
+/** Internal transfer between the user's own accounts (kept out of income and expenses). */
+function isOwnAccountTransfer(description: string): boolean {
+  if (isHapoalimBitTransfer(description)) return false;
+  const normalized = normalizeSpaces(description);
+  return normalized.includes('העברה') && normalized.includes('חשבון');
+}
+
+/**
  * True when a credit row must not be imported as income: fees, securities,
  * and internal transfers between the user's own accounts.
+ * Hapoalim Bit credits are real incoming transfers and are kept.
  */
 export function shouldExcludeBankRow(description: string): boolean {
   const normalized = normalizeSpaces(description);
   if (matchesAnyKeyword(normalized, BANK_SECURITIES_KEYWORDS)) return true;
   if (matchesAnyKeyword(normalized, BANK_FEE_KEYWORDS)) return true;
-  return normalized.includes('העברה') && normalized.includes('חשבון');
+  return isOwnAccountTransfer(normalized);
 }
 
 /**
  * True when a debit must not become a household expense:
  * credit-card settlements (tracked separately) and securities / investments.
- * Standing orders, outgoing checks, and ATM cash withdrawals are kept.
+ * Standing orders, outgoing checks, ATM cash withdrawals, and Bit transfers are kept.
  */
 export function shouldExcludeBankExpense(description: string): boolean {
   if (matchesAnyKeyword(description, BANK_CARD_SETTLEMENT_KEYWORDS)) return true;
   if (matchesAnyKeyword(description, BANK_SECURITIES_KEYWORDS)) return true;
   if (matchesAnyKeyword(description, BANK_FEE_KEYWORDS)) return true;
-  const normalized = normalizeSpaces(description);
-  return normalized.includes('העברה') && normalized.includes('חשבון');
+  return isOwnAccountTransfer(description);
 }
 
 /** Maps a bank debit description to an expense category. */
@@ -1754,13 +1805,41 @@ export function mapIncomeLabel(description: string): string {
   return normalized;
 }
 
+/** Which side of an ambiguous numeric date is the month. */
+export type DiscountDateOrder = 'mdy' | 'dmy';
+
+/**
+ * Discount's website CSV is day/month (`13/12/26`, `30/11/26`). Its Excel
+ * export can stringify serials as month/day. A single unambiguous date in the
+ * column decides the file; when every pair is ambiguous, keep month/day.
+ */
+export function detectDiscountDateOrder(values: readonly unknown[]): DiscountDateOrder {
+  let sawDayFirst = false;
+  let sawMonthFirst = false;
+
+  values.forEach((value) => {
+    if (typeof value === 'number' || value instanceof Date) return;
+    const text = toSafeString(value).replace(/\s+\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?.*$/, '').trim();
+    const match = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/);
+    if (!match) return;
+
+    const first = Number.parseInt(match[1], 10);
+    const second = Number.parseInt(match[2], 10);
+    if (first > 12 && second >= 1 && second <= 12) sawDayFirst = true;
+    if (second > 12 && first >= 1 && first <= 12) sawMonthFirst = true;
+  });
+
+  if (sawDayFirst && !sawMonthFirst) return 'dmy';
+  return 'mdy';
+}
+
 /**
  * Discount Excel dates arrive as serial numbers (preferred) or as M/D/YY text
- * when SheetJS stringifies them. Ambiguous numeric pairs (both ≤ 12) use M/D
- * because that is the format Discount's export produces.
- * Also accepts ISO and dd/MM when day > 12.
+ * when SheetJS stringifies them. Ambiguous numeric pairs (both ≤ 12) follow
+ * `order` (month/day unless the sheet proved day/month).
+ * Also accepts ISO and a pair that is unambiguous on its own.
  */
-export function parseDiscountDate(value: unknown): string {
+export function parseDiscountDate(value: unknown, order: DiscountDateOrder = 'mdy'): string {
   if (typeof value === 'number' || value instanceof Date) {
     return parseCalDate(value);
   }
@@ -1792,8 +1871,13 @@ export function parseDiscountDate(value: unknown): string {
   if (first > 12 && second <= 12) {
     day = first;
     month = second;
+  } else if (second > 12 && first <= 12) {
+    month = first;
+    day = second;
+  } else if (order === 'dmy') {
+    day = first;
+    month = second;
   } else {
-    // M/D (Discount / US Excel) — also covers unambiguous second > 12.
     month = first;
     day = second;
   }
@@ -1830,9 +1914,13 @@ export function parseDiscountIncomeRows(rows: SheetRow[]): BankIncomeTransaction
   const columns = mapDiscountColumns(rows[headerIndex]);
   if (!columns) return [];
 
+  const dataRows = rows.slice(headerIndex + 1);
+  const dateOrder = detectDiscountDateOrder(
+    columns.date === -1 ? [] : dataRows.map((row) => row[columns.date])
+  );
   const incomes: BankIncomeTransaction[] = [];
 
-  rows.slice(headerIndex + 1).forEach((row) => {
+  dataRows.forEach((row) => {
     if (isBlankRow(row) || isTotalRow(toSafeString(row[0]))) return;
 
     const description = toSafeString(row[columns.description]);
@@ -1843,7 +1931,7 @@ export function parseDiscountIncomeRows(rows: SheetRow[]): BankIncomeTransaction
     if (amount === null || amount <= 0) return;
 
     const rawDate = columns.date === -1 ? '' : row[columns.date];
-    const isoDate = parseDiscountDate(rawDate);
+    const isoDate = parseDiscountDate(rawDate, dateOrder);
     const label = mapIncomeLabel(description);
 
     incomes.push({
@@ -1868,9 +1956,13 @@ export function parseDiscountExpenseRows(rows: SheetRow[]): BankExpenseTransacti
   const columns = mapDiscountColumns(rows[headerIndex]);
   if (!columns) return [];
 
+  const dataRows = rows.slice(headerIndex + 1);
+  const dateOrder = detectDiscountDateOrder(
+    columns.date === -1 ? [] : dataRows.map((row) => row[columns.date])
+  );
   const expenses: BankExpenseTransaction[] = [];
 
-  rows.slice(headerIndex + 1).forEach((row) => {
+  dataRows.forEach((row) => {
     if (isBlankRow(row) || isTotalRow(toSafeString(row[0]))) return;
 
     const description = toSafeString(row[columns.description]);
@@ -1882,7 +1974,7 @@ export function parseDiscountExpenseRows(rows: SheetRow[]): BankExpenseTransacti
 
     const amount = Math.abs(signed);
     const rawDate = columns.date === -1 ? '' : row[columns.date];
-    const isoDate = parseDiscountDate(rawDate);
+    const isoDate = parseDiscountDate(rawDate, dateOrder);
     const cleanedDescription = mapBankExpenseDescription(description);
 
     expenses.push({
@@ -1901,8 +1993,7 @@ export function parseDiscountExpenseRows(rows: SheetRow[]): BankExpenseTransacti
 
 /** Parses a Bank Discount statement file into income + expense rows for preview. */
 export async function parseBankIncomeFile(file: File): Promise<BankIncomeImportResult> {
-  const buffer = await file.arrayBuffer();
-  const workbook = readWorkbookWithLimits(buffer);
+  const workbook = await readBankWorkbook(file);
 
   for (const sheetName of workbook.SheetNames) {
     const sheet = workbook.Sheets[sheetName];

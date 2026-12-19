@@ -50,6 +50,8 @@ import {
   buildCategorySelectOptions,
   formatCurrency,
   formatMonthYear,
+  BANK_STATEMENT_INPUT_ACCEPT,
+  isBankStatementFile,
   isCategoryType,
   isCreditAmount,
   lookupMerchant,
@@ -416,7 +418,10 @@ export function BankImportModal({
     notifications.show({
       color: 'red',
       title: 'שגיאה',
-      message: 'ניתן להעלות קבצי אקסל בפורמט xlsx בלבד.',
+      message:
+        mode === 'bank'
+          ? 'ניתן להעלות קובץ אקסל (xlsx) או CSV של עובר ושב.'
+          : 'ניתן להעלות קבצי אקסל בפורמט xlsx בלבד.',
     });
   };
 
@@ -823,9 +828,11 @@ export function BankImportModal({
               <ExcelFileDropArea
                 loading={loading}
                 multiple
+                accept={mode === 'bank' ? BANK_STATEMENT_INPUT_ACCEPT : undefined}
+                isAcceptedFile={mode === 'bank' ? isBankStatementFile : undefined}
                 title={
                   mode === 'bank'
-                    ? 'גרור לכאן דוחות עובר ושב מהבנק (xlsx) או לחץ לבחירה'
+                    ? 'גרור לכאן דוחות עובר ושב מהבנק (xlsx או csv) או לחץ לבחירה'
                     : 'גרור לכאן דוחות עסקאות מכאל או ממקס (xlsx) או לחץ לבחירה'
                 }
                 subtitle={
